@@ -1,0 +1,915 @@
+# frozen_string_literal: true
+# takeoff_mvp/loader.rb — Inspector list + Editor window (HtmlDialog)
+# - Inspector panel: search + list of all takeoffs (name left, qty+unit right). Click row to edit.
+# - Editor window: fields (Name, Code, Measure -> Unit locked, Factor, Notes) + actions.
+# - Transform-aware quantities; hard measure->unit mapping (sf/lf/cf/ea); model-level index with auto-rebuild.
+
+module TakeoffMVP
+  EXTENSION_NAME = 'Takeoff MVP'.freeze
+  DKEY           = 'Takeoff'.freeze        # per-entity attributes
+  MDKEY          = 'Takeoff_Model'.freeze  # model-level attributes (index)
+
+  # ------------------------------
+  # Utilities
+  # ------------------------------
+  module Util
+    module_function
+
+    # ---- Measure → Unit (ENFORCED)
+    def unit_for(measure_sym)
+      case measure_sym.to_sym
+      when :area, :material_area then 'sf'
+      when :length               then 'lf'
+      when :volume               then 'cf'
+      when :count                then 'ea'
+      else 'ea'
+      end
+    end
+
+    def entities_of(entity)
+      case entity
+      when Sketchup::Model
+        entity.entities
+      when Sketchup::Group, Sketchup::ComponentInstance
+        entity.definition.entities
+      else
+        nil
+      end
+    end
+
+    # Depth-first traversal with accumulated transform (xf maps local->model space)
+    def each_entity_with_xform(root, xform = Geom::Transformation.new, &block)
+      stack = [[root, xform]]
+      seen  = {}
+      while (pair = stack.pop)
+        ent, xf = pair
+        next unless ent&.valid?
+        next if seen[ent.object_id]
+        seen[ent.object_id] = true
+
+        block.call(ent, xf)
+
+        ents = entities_of(ent)
+        next unless ents
+
+        next_xf =
+          case ent
+          when Sketchup::Group, Sketchup::ComponentInstance
+            xf * ent.transformation
+          else
+            xf
+          end
+
+        ents.each do |child|
+          next unless child.is_a?(Sketchup::Group) ||
+                      child.is_a?(Sketchup::ComponentInstance) ||
+                      child.is_a?(Sketchup::Face) ||
+                      child.is_a?(Sketchup::Edge)
+          stack << [child, next_xf]
+        end
+      end
+    end
+
+    # -------- Attribute storage on entities
+    def items_for(entity)
+      dict = entity.attribute_dictionary(DKEY, false)
+      return [] unless dict
+      raw = dict['items_json']
+      return [] unless raw.is_a?(String) && !raw.empty?
+      JSON.parse(raw, symbolize_names: true)
+    rescue JSON::ParserError
+      []
+    end
+
+    def set_items(entity, arr)
+      dict = entity.attribute_dictionary(DKEY, true)
+      dict['items_json'] = JSON.generate(arr)
+    end
+
+    def add_item(entity, item_hash)
+      arr = items_for(entity)
+      arr << item_hash
+      set_items(entity, arr)
+    end
+
+    def remove_item_from_entity(entity, item_id)
+      arr = items_for(entity)
+      arr.reject! { |it| it[:item_id] == item_id }
+      set_items(entity, arr)
+    end
+
+    # -------- Geometry primitives
+    def face_area(face, xform, only_material: nil)
+      return 0.0 unless face.valid?
+      if only_material
+        mat = face.material&.display_name
+        return 0.0 unless mat && mat == only_material
+      end
+      face.area(xform).to_f # sq in
+    end
+
+    def edge_length(edge, xform, only_material: nil)
+      return 0.0 unless edge.valid?
+      if only_material
+        mat = edge.material&.display_name
+        return 0.0 unless mat && mat == only_material
+      end
+      p1 = edge.start.position.transform(xform)
+      p2 = edge.end.position.transform(xform)
+      p1.distance(p2).to_f # inches
+    end
+
+    def entity_volume(entity)
+      return 0.0 unless entity.respond_to?(:volume)
+      v = entity.volume
+      v.is_a?(Numeric) ? v.to_f : 0.0 # cubic inches
+    end
+
+    # -------- Units conversion (based on ENFORCED unit_for)
+    def to_unit(qty_raw, measure)
+      case measure.to_sym
+      when :length               then qty_raw / 12.0      # in -> ft
+      when :area, :material_area then qty_raw / 144.0     # in² -> ft²
+      when :volume               then qty_raw / 1728.0    # in³ -> ft³
+      else qty_raw
+      end
+    end
+
+    # -------- IDs
+    def uid
+      "li_" + (Time.now.to_f * 1000).to_i.to_s(36) + "_" + rand(36**6).to_s(36)
+    end
+
+    def pid(entity)
+      entity.respond_to?(:persistent_id) ? entity.persistent_id : entity.object_id
+    end
+  end
+
+  # ------------------------------
+  # Model-level registry: item_id -> [persistent_ids]
+  # ------------------------------
+  module Registry
+    module_function
+
+    def read_index(model)
+      raw = model.get_attribute(MDKEY, 'index_json')
+      return {} unless raw.is_a?(String) && !raw.empty?
+      JSON.parse(raw)
+    rescue JSON::ParserError
+      {}
+    end
+
+    def write_index(model, hash)
+      model.set_attribute(MDKEY, 'index_json', JSON.generate(hash))
+    end
+
+    def add_link(model, item_id, pid)
+      idx = read_index(model)
+      arr = idx[item_id] || []
+      unless arr.include?(pid)
+        arr << pid
+        idx[item_id] = arr
+        write_index(model, idx)
+      end
+    end
+
+    def remove_link(model, item_id, pid)
+      idx = read_index(model)
+      return unless idx[item_id]
+      idx[item_id].delete(pid)
+      idx.delete(item_id) if idx[item_id].empty?
+      write_index(model, idx)
+    end
+
+    def pids_for_item(model, item_id)
+      (read_index(model)[item_id] || []).dup
+    end
+
+    def all_items(model)
+      seen = {}
+      Util.each_entity_with_xform(model) do |ent, _|
+        Util.items_for(ent).each do |it|
+          iid = it[:item_id]
+          next unless iid
+          seen[iid] ||= it
+        end
+      end
+      seen
+    end
+
+    def ensure_index(model)
+      idx = {}
+      Util.each_entity_with_xform(model) do |ent, _|
+        pid = Util.pid(ent)
+        Util.items_for(ent).each do |it|
+          iid = it[:item_id]
+          next unless iid
+          (idx[iid] ||= []) << pid
+        end
+      end
+      write_index(model, idx)
+    end
+
+    def update_item_fields(model, item_id, new_fields)
+      pids_for_item(model, item_id).each do |pid|
+        ent = model.find_entity_by_persistent_id(pid) rescue nil
+        next unless ent&.valid?
+        items = Util.items_for(ent)
+        changed = false
+        items.map! do |it|
+          if it[:item_id] == item_id
+            changed = true
+            ms = (new_fields[:measure] || it[:measure]).to_sym
+            it.merge(new_fields).merge(unit: Util.unit_for(ms))
+          else
+            it
+          end
+        end
+        Util.set_items(ent, items) if changed
+      end
+    end
+
+    def delete_item_everywhere(model, item_id)
+      pids_for_item(model, item_id).each do |pid|
+        ent = model.find_entity_by_persistent_id(pid) rescue nil
+        next unless ent&.valid?
+        Util.remove_item_from_entity(ent, item_id)
+      end
+      idx = read_index(model)
+      idx.delete(item_id)
+      write_index(model, idx)
+    end
+  end
+
+  # ------------------------------
+  # Auto index rebuilder (Option C) + UI refresh
+  # ------------------------------
+  module AutoIndex
+    @busy = false
+    module_function
+    def rebuild!(model)
+      return unless model&.valid?
+      return if @busy
+      @busy = true
+      begin
+        Registry.ensure_index(model)
+        # Refresh any open panels shortly after commit
+        UI.start_timer(0.05, false) do
+          begin
+            TakeoffMVP::Inspector.refresh
+            TakeoffMVP::Editor.refresh_if_open
+          rescue
+          end
+        end
+      ensure
+        @busy = false
+      end
+    end
+  end
+
+  class ModelObs < Sketchup::ModelObserver
+    def onTransactionCommit(model); AutoIndex.rebuild!(model); end
+    def onTransactionUndo(model);    AutoIndex.rebuild!(model); end
+    def onTransactionRedo(model);    AutoIndex.rebuild!(model); end
+  end
+
+  class AppObs < Sketchup::AppObserver
+    def onNewModel(model)  ; attach(model); end
+    def onOpenModel(model) ; attach(model); end
+    private
+    def attach(model)
+      @model_obs ||= ModelObs.new
+      model.add_observer(@model_obs)
+      AutoIndex.rebuild!(model)
+    end
+  end
+
+  # ------------------------------
+  # Quantifiers (transform-aware)
+  # ------------------------------
+  module Quant
+    module_function
+
+    def area(entity, xform:, material: nil)
+      case entity
+      when Sketchup::Face
+        Util.face_area(entity, xform, only_material: material)
+      when Sketchup::Group, Sketchup::ComponentInstance
+        sum = 0.0
+        xf  = xform * entity.transformation
+        entity.definition.entities.grep(Sketchup::Face) { |f| sum += Util.face_area(f, xf, only_material: material) }
+        sum
+      when Sketchup::Model
+        sum = 0.0
+        entity.entities.grep(Sketchup::Face) { |f| sum += Util.face_area(f, xform, only_material: material) }
+        sum
+      else
+        0.0
+      end
+    end
+
+    def length(entity, xform:, material: nil)
+      case entity
+      when Sketchup::Edge
+        Util.edge_length(entity, xform, only_material: material)
+      when Sketchup::Group, Sketchup::ComponentInstance
+        sum = 0.0
+        xf  = xform * entity.transformation
+        entity.definition.entities.grep(Sketchup::Edge) { |e| sum += Util.edge_length(e, xf, only_material: material) }
+        sum
+      when Sketchup::Model
+        sum = 0.0
+        entity.entities.grep(Sketchup::Edge) { |e| sum += Util.edge_length(e, xform, only_material: material) }
+        sum
+      else
+        0.0
+      end
+    end
+
+    def volume(entity, xform:)
+      case entity
+      when Sketchup::Group, Sketchup::ComponentInstance
+        v = Util.entity_volume(entity) # includes instance scaling
+        return v if v > 0.0
+        sum = 0.0
+        entity.definition.entities.each do |e|
+          next unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+          sum += Util.entity_volume(e)
+        end
+        sum
+      when Sketchup::Model
+        sum = 0.0
+        entity.entities.each do |e|
+          next unless e.is_a?(Sketchup::Group) || e.is_a?(Sketchup::ComponentInstance)
+          sum += Util.entity_volume(e)
+        end
+        sum
+      else
+        0.0
+      end
+    end
+
+    def count(_entity) = 1.0
+  end
+
+  # ------------------------------
+  # Aggregation & totals
+  # ------------------------------
+  class Aggregator
+    Result = Struct.new(:item_id, :code, :name, :measure, :unit, :qty, :notes, keyword_init: true)
+    def initialize
+      @rows = Hash.new { |h,k| h[k] = 0.0 }
+      @meta = {}
+    end
+    def add_row(key, qty, meta)
+      @rows[key] += qty
+      @meta[key] = meta
+    end
+    def rows
+      @rows.map { |k, qty|
+        meta = @meta[k]
+        Result.new(**meta.merge(qty: qty))
+      }
+    end
+  end
+
+  module Compute
+    module_function
+    def totals(model)
+      aggr  = Aggregator.new
+      Util.each_entity_with_xform(model, Geom::Transformation.new) do |ent, xf|
+        next unless ent.valid?
+        Util.items_for(ent).each do |item|
+          measure = item[:measure].to_sym
+          raw =
+            case measure
+            when :area         then Quant.area(ent, xform: xf, material: nil)
+            when :material_area
+              Quant.area(ent, xform: xf, material: item[:notes].to_s)
+            when :length       then Quant.length(ent, xform: xf, material: nil)
+            when :volume       then Quant.volume(ent, xform: xf)
+            when :count        then Quant.count(ent)
+            else 0.0
+            end
+          qty  = Util.to_unit(raw, measure) * item[:factor].to_f
+          unit = Util.unit_for(measure)
+          key = [item[:item_id], item[:code], item[:name], measure, unit, item[:notes]]
+          aggr.add_row(key, qty, {
+            item_id: item[:item_id], code: item[:code], name: item[:name],
+            measure: measure, unit: unit, notes: item[:notes]
+          })
+        end
+      end
+      aggr.rows
+    end
+  end
+
+  # ------------------------------
+  # Inspector (list) & Editor (fields/actions)
+  # ------------------------------
+  module Inspector
+    module_function
+
+    def open
+      @dlg&.close
+      @dlg = UI::HtmlDialog.new({
+        dialog_title: 'Takeoff Panel',
+        width: 640, height: 520, resizable: true,
+        style: UI::HtmlDialog::STYLE_DIALOG
+      })
+      @dlg.add_action_callback('panel_ready'){ |_d,_| refresh }
+      @dlg.add_action_callback('openEditor'){ |_d, item_id| Editor.open(item_id.to_s) }
+      @dlg.add_action_callback('newItem'){ |_d,_| Editor.open(nil) } # create mode
+      @dlg.add_action_callback('refresh'){ |_d,_| refresh }
+      @dlg.set_html(html)
+      @dlg.center
+      @dlg.show
+    end
+
+    def refresh
+      return unless @dlg
+      model = Sketchup.active_model
+      rows  = Compute.totals(model)
+      payload = rows.map { |r|
+        { item_id: r.item_id, name: r.name, code: r.code,
+          measure: r.measure.to_s, unit: r.unit, qty: r.qty }
+      }
+      @dlg.execute_script("window.Takeoff.loadList(#{JSON.generate(payload)})")
+    rescue
+      # ignore if dialog closed
+    end
+
+    def html
+      <<~HTML
+      <!doctype html>
+      <html>
+      <head>
+        <meta charset="utf-8" />
+        <title>Takeoff Panel</title>
+        <style>
+          * { box-sizing:border-box; font-family:-apple-system, Segoe UI, Roboto, sans-serif; }
+          body { margin:0; padding:12px; background:#f8f9fb; color:#111; }
+          header { display:flex; gap:8px; align-items:center; margin-bottom:8px; }
+          input, button { padding:8px; border:1px solid #d0d7de; border-radius:8px; }
+          button { cursor:pointer; }
+          #search { flex:1; }
+          .list { background:#fff; border:1px solid #e5e7eb; border-radius:12px; height: calc(100vh - 84px); overflow:auto; }
+          .row { display:grid; grid-template-columns: 1fr 120px; gap:8px; padding:10px 12px; align-items:center; }
+          .row + .row { border-top:1px solid #eef0f3; }
+          .row:hover { background:#f3f4f6; }
+          .name { font-weight:600; }
+          .meta { color:#6b7280; font-size:12px; }
+          .qty { text-align:right; font-variant-numeric:tabular-nums; }
+          .topbar { display:flex; gap:8px; margin-bottom:8px; }
+        </style>
+      </head>
+      <body>
+        <header class="topbar">
+          <button onclick="skp('newItem')">+ New</button>
+          <input id="search" placeholder="Search name / code / measure…" />
+          <button onclick="skp('refresh')">Refresh</button>
+        </header>
+
+        <div class="list" id="list"></div>
+
+        <script>
+          const el = id => document.getElementById(id);
+          const fmt = q => (Math.round(q*1000)/1000).toString();
+
+          function skp(action, payload){
+            if (window.sketchup && window.sketchup[action]) { window.sketchup[action](payload); }
+          }
+
+          window.Takeoff = (function(){
+            let rows = [];
+            function render(){
+              const q = el('search').value.toLowerCase();
+              const list = el('list'); list.innerHTML = '';
+              rows
+                .filter(r => (r.name+' '+(r.code||'')+' '+r.measure).toLowerCase().includes(q))
+                .sort((a,b)=> a.name.localeCompare(b.name))
+                .forEach(r=>{
+                  const div = document.createElement('div');
+                  div.className = 'row';
+                  div.innerHTML = `
+                    <div>
+                      <div class="name">${r.name}</div>
+                      <div class="meta">${r.code || '—'} • ${r.measure}</div>
+                    </div>
+                    <div class="qty">${fmt(r.qty)} ${r.unit}</div>
+                  `;
+                  div.onclick = () => skp('openEditor', r.item_id);
+                  list.appendChild(div);
+                });
+              if (!list.children.length) {
+                const blank = document.createElement('div');
+                blank.className = 'row';
+                blank.innerHTML = `<div class="meta">No takeoffs yet. Click “+ New”.</div><div></div>`;
+                list.appendChild(blank);
+              }
+            }
+            function loadList(arr){ rows = Array.isArray(arr)?arr:[]; render(); }
+            el('search').addEventListener('input', render);
+            return { loadList };
+          })();
+
+          // ready handshake
+          document.addEventListener('DOMContentLoaded', ()=> { if (window.sketchup && window.sketchup.panel_ready) window.sketchup.panel_ready(''); });
+        </script>
+      </body>
+      </html>
+      HTML
+    end
+  end
+
+  module Editor
+    module_function
+
+    def open(item_id)
+      @dlg&.close
+      @dlg = UI::HtmlDialog.new({
+        dialog_title: (item_id ? 'Edit Takeoff' : 'New Takeoff'),
+        width: 560, height: 520, resizable: true,
+        style: UI::HtmlDialog::STYLE_DIALOG
+      })
+      @dlg.add_action_callback('panel_ready'){ |_d,_| load(item_id) }
+      @dlg.add_action_callback('save'){ |_d, json| save(json) }
+      @dlg.add_action_callback('select'){ |_d, iid| select_entities(iid.to_s) }
+      @dlg.add_action_callback('assign'){ |_d, iid| assign_to_selection(iid.to_s) }
+      @dlg.add_action_callback('remove'){ |_d, iid| remove_from_selection(iid.to_s) }
+      @dlg.add_action_callback('delete'){ |_d, iid| delete_everywhere(iid.to_s) }
+      @dlg.set_html(html)
+      @dlg.center
+      @dlg.show
+    end
+
+    def refresh_if_open
+      return unless @dlg
+      # Re-load current item to update qty preview (if still exists)
+      @dlg.execute_script("window.Takeoff.refreshFromSketchUp()")
+    rescue
+    end
+
+    def load(item_id)
+      model = Sketchup.active_model
+      if item_id && !item_id.empty?
+        # existing item: fetch its latest fields from any entity carrying it
+        all = Registry.all_items(model)
+        it = all[item_id]
+        unless it
+          @dlg.execute_script("window.Takeoff.onMissing()")
+          return
+        end
+        ms = (it[:measure] || :count).to_sym
+        it = it.merge(unit: Util.unit_for(ms))
+        send_payload(it)
+      else
+        # new item template
+        send_payload({ item_id: '', name: '', code: '', measure: 'area', unit: 'sf', factor: 1.0, notes: '' })
+      end
+    end
+
+    def send_payload(it)
+      @dlg.execute_script("window.Takeoff.loadForm(#{JSON.generate(it)})")
+    end
+
+    def selection_totals(item)
+      # compute qty for preview (using the item fields) over the whole model
+      rows = Compute.totals(Sketchup.active_model)
+      row = rows.find{ |r| r.name == item[:name] && r.measure.to_s == item[:measure].to_s && r.code.to_s == item[:code].to_s }
+      row ? row.qty : nil
+    end
+
+    # ---- Actions
+    def save(json)
+      h = JSON.parse(json, symbolize_names: true)
+      model = Sketchup.active_model
+      ms = h[:measure].to_s.downcase.to_sym
+
+      model.start_operation('Save Takeoff', true)
+      if h[:item_id].to_s.strip.empty?
+        # create new id and optionally assign to selection
+        item_id = Util.uid
+        item = {
+          item_id: item_id, name: h[:name].to_s, code: h[:code].to_s,
+          measure: ms, factor: h[:factor].to_f, unit: Util.unit_for(ms), notes: h[:notes].to_s
+        }
+        sel = model.selection
+        if sel.empty?
+          idx = Registry.read_index(model); idx[item_id] = []; Registry.write_index(model, idx)
+        else
+          sel.each do |e|
+            Util.add_item(e, item)
+            Registry.add_link(model, item_id, Util.pid(e))
+          end
+        end
+        model.commit_operation
+        AutoIndex.rebuild!(model)
+        @dlg.execute_script("window.Takeoff.onSaved('#{item_id}')")
+      else
+        item_id = h[:item_id].to_s
+        Registry.update_item_fields(model, item_id, {
+          name: h[:name].to_s, code: h[:code].to_s,
+          measure: ms, factor: h[:factor].to_f,
+          unit: Util.unit_for(ms), notes: h[:notes].to_s
+        })
+        model.commit_operation
+        AutoIndex.rebuild!(model)
+        @dlg.execute_script("window.Takeoff.onSaved('#{item_id}')")
+      end
+    end
+
+    def select_entities(item_id)
+      model = Sketchup.active_model
+      pids = Registry.pids_for_item(model, item_id)
+      ents = pids.map { |pid| model.find_entity_by_persistent_id(pid) rescue nil }.compact.select(&:valid?)
+      sel = model.selection; sel.clear; ents.each { |e| sel.add(e) }
+    end
+
+    def assign_to_selection(item_id)
+      model = Sketchup.active_model
+      it = Registry.all_items(model)[item_id]
+      return unless it
+      ms = (it[:measure] || :count).to_sym
+      norm = it.merge(unit: Util.unit_for(ms))
+      sel = model.selection
+      return if sel.empty?
+      model.start_operation('Assign To Selection', true)
+      sel.each do |e|
+        arr = Util.items_for(e)
+        unless arr.any? { |row| row[:item_id] == item_id }
+          Util.add_item(e, norm)
+          Registry.add_link(model, item_id, Util.pid(e))
+        end
+      end
+      model.commit_operation
+      AutoIndex.rebuild!(model)
+    end
+
+    def remove_from_selection(item_id)
+      model = Sketchup.active_model
+      sel = model.selection
+      return if sel.empty?
+      model.start_operation('Remove From Selection', true)
+      sel.each do |e|
+        before = Util.items_for(e).length
+        Util.remove_item_from_entity(e, item_id)
+        after  = Util.items_for(e).length
+        if before != after
+          Registry.remove_link(model, item_id, Util.pid(e))
+        end
+      end
+      model.commit_operation
+      AutoIndex.rebuild!(model)
+    end
+
+    def delete_everywhere(item_id)
+      model = Sketchup.active_model
+      model.start_operation('Delete Takeoff', true)
+      Registry.delete_item_everywhere(model, item_id)
+      model.commit_operation
+      AutoIndex.rebuild!(model)
+      @dlg.execute_script("window.Takeoff.onDeleted()")
+    end
+
+    def html
+      <<~HTML
+      <!doctype html>
+      <html>
+      <head>
+        <meta charset="utf-8" />
+        <title>Takeoff Editor</title>
+        <style>
+        * { box-sizing:border-box; font-family:-apple-system, Segoe UI, Roboto, sans-serif; }
+        body { margin:0; padding:12px; background:#f8f9fb; color:#111; }
+        .grid { display:grid; grid-template-columns: 1fr 1fr; gap:12px; }
+        input, select, button { padding:8px; border:1px solid #d0d7de; border-radius:8px; }
+        button { cursor:pointer; }
+        .row { display:flex; gap:8px; align-items:center; margin-top:10px; flex-wrap:wrap; }
+        .muted { color:#6b7280; font-size:12px; }
+        .spacer { height:6px; }
+
+        /* Button layout (predictable) */
+        .buttons { display: grid; gap: 8px; margin-top: 10px; }
+        .buttons-3 { grid-template-columns: repeat(3, minmax(160px, 1fr)); }
+        .buttons-2 { grid-template-columns: repeat(2, minmax(160px, 1fr)); }
+        .buttons button { width: 100%; }
+
+        /* Status bottom-left */
+        .statusbar {
+            margin-top: 8px;
+            display: flex;
+            justify-content: flex-start; /* left */
+        }
+        .statusbar .status {
+            font-size: 12px;
+            color: #6b7280;
+            min-height: 1em;  /* prevents layout jump */
+            white-space: nowrap;
+        }
+        /* Unified button grid: 3 equal columns, wraps as needed */
+        .btn-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin-top: 10px;
+        }
+
+        /* Make all buttons look the same size and align text nicely */
+        .btn-grid button {
+        width: 100%;
+        min-height: 44px;                 /* same vertical height */
+        display: flex;                    /* center text vertically */
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        white-space: normal;              /* allow wrapping for long labels */
+        line-height: 1.2;                 /* tidy two-line buttons */
+        padding: 10px 12px;               /* consistent padding */
+        }
+        </style>
+
+      </head>
+      <body>
+        <div style="margin-bottom:8px;">
+          <label>Name<br><input id="f_name" placeholder="Name" style="width:100%;"></label>
+        </div>
+
+        <div class="grid">
+          <div><label>Code<br><input id="f_code" placeholder="Code" style="width:100%;"></label></div>
+          <div><label>Measure<br>
+            <select id="f_measure" style="width:100%;">
+              <option>area</option><option>length</option><option>volume</option><option>count</option><option>material_area</option>
+            </select></label>
+          </div>
+
+          <div>
+            <label>Unit<br>
+              <select id="f_unit" disabled style="width:100%;"><option>sf</option></select>
+            </label>
+            <div class="muted">Unit is determined by Measure.</div>
+          </div>
+
+          <div><label>Factor<br><input id="f_factor" placeholder="1.0" value="1.0" style="width:100%;"></label></div>
+          <div><label>Notes<br><input id="f_notes" placeholder="Notes" style="width:100%;"></label></div>
+        </div>
+
+        <div class="spacer"></div>
+
+        <div class="btn-grid">
+            <button id="btn_save"   disabled>Save</button>
+            <button id="btn_select">Select in Model</button>
+            <button id="btn_assign">Assign to Current Selection</button>
+            <button id="btn_remove">Remove from Current Selection</button>
+            <button id="btn_delete">Delete Everywhere</button>
+        </div>
+
+        <div class="statusbar">
+            <span class="status" id="status"></span>
+        </div>
+
+
+
+
+        <script>
+          const el = id => document.getElementById(id);
+          const UNIT_FOR = { area:'sf', material_area:'sf', length:'lf', volume:'cf', count:'ea' };
+          let current = null; // item_id or null for new
+          let dirty = false;
+
+          function skp(action, payload){
+            if (window.sketchup && window.sketchup[action]) { window.sketchup[action](payload); }
+          }
+          function setUnit(measure){
+            const u = UNIT_FOR[measure] || 'ea';
+            el('f_unit').innerHTML = `<option>${u}</option>`;
+            el('f_unit').value = u;
+          }
+          function setDirty(v){
+            dirty = !!v;
+            el('btn_save').disabled = !dirty;
+          }
+          function loadForm(it){
+            current = it.item_id || '';
+            el('f_name').value    = it.name || '';
+            el('f_code').value    = it.code || '';
+            el('f_measure').value = (it.measure || 'area');
+            el('f_factor').value  = (it.factor != null ? it.factor : 1.0);
+            el('f_notes').value   = it.notes || '';
+            setUnit(el('f_measure').value);
+            setDirty(false);
+            el('status').textContent = current ? `Editing ${current}` : 'New takeoff';
+          }
+          function refreshFromSketchUp(){
+            // noop; we rely on parent auto refresh; keep hook for future
+          }
+          function onMissing(){ el('status').textContent = 'Item not found.'; }
+          function onDeleted(){ window.close(); }
+          function onSaved(item_id){
+            current = item_id;
+            el('status').textContent = 'Saved ✓';
+            setTimeout(()=>{ if (el('status').textContent === 'Saved ✓') el('status').textContent=''; }, 1500);
+          }
+
+          // Exposed to Ruby
+          window.Takeoff = { loadForm, refreshFromSketchUp, onMissing, onDeleted, onSaved };
+
+          // Wire inputs -> dirty
+          ['f_name','f_code','f_measure','f_factor','f_notes'].forEach(id=>{
+            const e = el(id);
+            e.addEventListener(e.tagName==='SELECT' ? 'change' : 'input', ()=>{
+              if (id==='f_measure') setUnit(e.value);
+              setDirty(true);
+            });
+          });
+
+          // Buttons
+          el('btn_save').onclick = ()=>{
+            const m = el('f_measure').value;
+            const payload = {
+              item_id: current,
+              name:    el('f_name').value,
+              code:    el('f_code').value,
+              measure: m,
+              factor:  parseFloat(el('f_factor').value || '1'),
+              unit:    UNIT_FOR[m], // derived
+              notes:   el('f_notes').value
+            };
+            skp('save', JSON.stringify(payload));
+            setDirty(false);
+          };
+          el('btn_select').onclick = ()=> current && skp('select', current);
+          el('btn_assign').onclick = ()=> current && skp('assign', current);
+          el('btn_remove').onclick = ()=> current && skp('remove', current);
+          el('btn_delete').onclick = ()=> current && skp('delete', current);
+
+          // ready
+          document.addEventListener('DOMContentLoaded', ()=> { if (window.sketchup && window.sketchup.panel_ready) window.sketchup.panel_ready(''); });
+        </script>
+      </body>
+      </html>
+      HTML
+    end
+  end
+
+  # ------------------------------
+  # CSV export via menu (unchanged behavior)
+  # ------------------------------
+  module Export
+    HEADERS = %w[ItemID Code Name Measure Unit Quantity Notes].freeze
+    module_function
+    def to_csv(rows)
+      CSV.generate do |csv|
+        csv << HEADERS
+        rows.each { |r| csv << [r.item_id, r.code, r.name, r.measure, r.unit, r.qty, r.notes] }
+      end
+    end
+    def save_panel(default = 'takeoff.csv', rows:)
+      path = UI.savepanel('Export CSV', '', default)
+      return unless path
+      File.write(path, to_csv(rows))
+      UI.messagebox("Exported #{rows.size} rows to:\n#{path}")
+    end
+  end
+
+  # ------------------------------
+  # Commands & Registration
+  # ------------------------------
+  module Commands
+    module_function
+
+    def open_inspector
+      Inspector.open
+    end
+
+    def export_csv
+      rows = Compute.totals(Sketchup.active_model)
+      Export.save_panel(rows: rows)
+    end
+  end
+
+  unless @loaded
+    @loaded = true
+    require 'json'
+    require 'csv'
+
+    menu = UI.menu('Plugins').add_submenu(EXTENSION_NAME)
+    menu.add_item('Open Takeoff Panel…') { Commands.open_inspector }
+    menu.add_item('Export CSV…')         { Commands.export_csv }
+
+    tb = UI::Toolbar.new(EXTENSION_NAME)
+    tb.add_item(UI::Command.new('Panel'){ Commands.open_inspector })
+    tb.add_item(UI::Command.new('Export'){ Commands.export_csv })
+    tb.show
+
+    # Observers
+    @app_obs ||= AppObs.new
+    Sketchup.add_observer(@app_obs)
+    begin
+      @model_obs ||= ModelObs.new
+      Sketchup.active_model.add_observer(@model_obs)
+      AutoIndex.rebuild!(Sketchup.active_model)
+    rescue
+    end
+  end
+end
