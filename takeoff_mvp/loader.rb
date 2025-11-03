@@ -8,7 +8,16 @@ module TakeoffMVP
   EXTENSION_NAME = 'Takeoff MVP'.freeze
   DKEY           = 'Takeoff'.freeze        # per-entity attributes
   MDKEY          = 'Takeoff_Model'.freeze  # model-level attributes (index)
-
+  @__attached ||= {}
+  
+  def self.attach_model_once(model)
+    return unless model&.valid?
+    return if @__attached[model.object_id]
+    @__attached[model.object_id] = true
+    @model_obs ||= ModelObs.new
+    model.add_observer(@model_obs)
+    AutoIndex.rebuild!(model)
+  end
   # ------------------------------
   # Utilities
   # ------------------------------
@@ -197,17 +206,25 @@ module TakeoffMVP
       seen
     end
 
-    def ensure_index(model)
-      idx = {}
-      Util.each_entity_with_xform(model) do |ent, _|
-        pid = Util.pid(ent)
-        Util.items_for(ent).each do |it|
-          iid = it[:item_id]
-          next unless iid
-          (idx[iid] ||= []) << pid
+    def build_index(model)
+        idx = {}
+        Util.each_entity_with_xform(model) do |ent, _|
+            pid = Util.pid(ent)
+            Util.items_for(ent).each do |it|
+                iid = it[:item_id]
+                next unless iid
+                (idx[iid] ||= []) << pid   
+            end
         end
-      end
-      write_index(model, idx)
+        idx
+    end
+
+    def ensure_index(model)
+        current = read_index(model)
+        fresh   = build_index(model)
+        return false if current == fresh  # no-op – avoid noisy writes
+        write_index(model, fresh)
+        true
     end
 
     def update_item_fields(model, item_id, new_fields)
@@ -252,7 +269,10 @@ module TakeoffMVP
       return if @busy
       @busy = true
       begin
+        # Append to the last user op; don't pollute Undo.
+        model.start_operation('Takeoff: Rebuild Index', true, false, true) # transparent
         Registry.ensure_index(model)
+        model.commit_operation
         # Refresh any open panels shortly after commit
         UI.start_timer(0.05, false) do
           begin
@@ -274,14 +294,8 @@ module TakeoffMVP
   end
 
   class AppObs < Sketchup::AppObserver
-    def onNewModel(model)  ; attach(model); end
-    def onOpenModel(model) ; attach(model); end
-    private
-    def attach(model)
-      @model_obs ||= ModelObs.new
-      model.add_observer(@model_obs)
-      AutoIndex.rebuild!(model)
-    end
+    def onNewModel(model)  ; TakeoffMVP.attach_model_once(model); end  
+    def onOpenModel(model) ; TakeoffMVP.attach_model_once(model); end
   end
 
   # ------------------------------
@@ -906,9 +920,7 @@ module TakeoffMVP
     @app_obs ||= AppObs.new
     Sketchup.add_observer(@app_obs)
     begin
-      @model_obs ||= ModelObs.new
-      Sketchup.active_model.add_observer(@model_obs)
-      AutoIndex.rebuild!(Sketchup.active_model)
+        TakeoffMVP.attach_model_once(Sketchup.active_model) # handle late loads
     rescue
     end
   end
